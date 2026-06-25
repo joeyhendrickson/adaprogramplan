@@ -21,12 +21,38 @@
     return window.__SUPABASE_CONFIG__ || {};
   }
 
+  function isSupabaseConfigured() {
+    var config = getSupabaseConfig();
+    return Boolean(config.url && config.anonKey);
+  }
+
   function initSupabaseClient() {
     var config = getSupabaseConfig();
-    if (!config.url || !config.anonKey || typeof supabase === "undefined") {
+    if (!isSupabaseConfigured() || typeof supabase === "undefined") {
       return null;
     }
     return supabase.createClient(config.url, config.anonKey);
+  }
+
+  async function ensureSupabaseClient() {
+    if (supabaseClient) {
+      return supabaseClient;
+    }
+    if (!isSupabaseConfigured()) {
+      return null;
+    }
+
+    for (var attempt = 0; attempt < 20; attempt += 1) {
+      supabaseClient = initSupabaseClient();
+      if (supabaseClient) {
+        return supabaseClient;
+      }
+      await new Promise(function (resolve) {
+        window.setTimeout(resolve, 100);
+      });
+    }
+
+    return null;
   }
 
   function usingSupabase() {
@@ -107,38 +133,55 @@
   }
 
   async function fetchHistoryList() {
-    if (usingSupabase()) {
+    if (isSupabaseConfigured()) {
+      if (!supabaseClient) {
+        throw new Error("Supabase client unavailable");
+      }
+
       var result = await supabaseClient
         .from("edit_history")
-        .select("*")
+        .select("id, createdAt, source, author, label, fieldCount, changedFields, created_at")
         .order("created_at", { ascending: false });
+
       if (result.error) {
         throw result.error;
       }
+
       return { versions: result.data || [] };
     }
     return localApiRequest("/api/history");
   }
 
   async function fetchCurrentVersion() {
-    if (usingSupabase()) {
-      var result = await supabaseClient.from("current_edit_version").select("*").limit(1);
+    if (isSupabaseConfigured()) {
+      if (!supabaseClient) {
+        throw new Error("Supabase client unavailable");
+      }
+
+      var result = await supabaseClient
+        .from("edit_versions")
+        .select("id, created_at, source, author, label, field_count, changed_fields, fields")
+        .order("created_at", { ascending: false })
+        .limit(1);
+
       if (result.error) {
         throw result.error;
       }
+
       var row = result.data && result.data[0];
       if (!row) {
         throw new Error("No current version");
       }
+
       return {
         version: {
           id: row.id,
-          createdAt: row.createdAt,
+          createdAt: row.created_at,
           source: row.source,
           author: row.author,
           label: row.label,
-          fieldCount: row.fieldCount,
-          changedFields: row.changedFields,
+          fieldCount: row.field_count,
+          changedFields: row.changed_fields,
         },
         fields: row.fields || {},
       };
@@ -147,7 +190,11 @@
   }
 
   async function createVersion(fields, source, author, label) {
-    if (usingSupabase()) {
+    if (isSupabaseConfigured()) {
+      if (!supabaseClient) {
+        throw new Error("Supabase client unavailable");
+      }
+
       var result = await supabaseClient.rpc("create_edit_version", {
         p_fields: fields,
         p_source: source,
@@ -173,7 +220,11 @@
   }
 
   async function restoreVersionRemote(versionId, author) {
-    if (usingSupabase()) {
+    if (isSupabaseConfigured()) {
+      if (!supabaseClient) {
+        throw new Error("Supabase client unavailable");
+      }
+
       var result = await supabaseClient.rpc("restore_edit_version", {
         p_version_id: versionId,
         p_author: author,
@@ -263,15 +314,18 @@
       var current = await fetchCurrentVersion();
       applyFields(current.fields || {});
       updateLatestLabel(current.version);
-      announce(
-        usingSupabase()
-          ? "Loaded latest shared version from Supabase edit history."
-          : "Loaded latest shared version from edit history."
-      );
+      if (isSupabaseConfigured()) {
+        announce("Connected to shared edit history.");
+      } else {
+        announce("Loaded latest shared version from edit history.");
+      }
       return current;
     } catch (error) {
-      if (usingSupabase()) {
-        announce("Unable to load Supabase edit history. Check your .env.local anon key and schema.");
+      if (isSupabaseConfigured()) {
+        announce("Unable to connect to Supabase edit history. Please refresh the page.");
+        if (latestVersionLabel) {
+          latestVersionLabel.textContent = "Supabase connection issue";
+        }
       } else {
         announce("Unable to load shared edit history. Using blank fields.");
       }
@@ -375,8 +429,9 @@
         await refreshHistory();
       } catch (error) {
         if (historyList) {
-          historyList.innerHTML =
-            '<li class="history-empty">Unable to load edit history. Check Supabase config or run server.py.</li>';
+          historyList.innerHTML = isSupabaseConfigured()
+            ? '<li class="history-empty">Unable to load edit history from Supabase.</li>'
+            : '<li class="history-empty">Unable to load edit history. Run server.py for local history.</li>';
         }
       }
       historyDialog.showModal();
@@ -462,13 +517,10 @@
   }
 
   document.addEventListener("DOMContentLoaded", async function () {
-    supabaseClient = initSupabaseClient();
+    await ensureSupabaseClient();
 
-    if (!usingSupabase()) {
-      var config = getSupabaseConfig();
-      if (!config.anonKey && latestVersionLabel) {
-        latestVersionLabel.textContent = "Add Supabase anon key to .env.local";
-      }
+    if (!isSupabaseConfigured() && latestVersionLabel) {
+      latestVersionLabel.textContent = "Local mode — start server.py for shared history";
     }
 
     initFields();
@@ -479,7 +531,7 @@
     try {
       await refreshHistory();
     } catch (error) {
-      if (latestVersionLabel && !usingSupabase()) {
+      if (latestVersionLabel && !isSupabaseConfigured()) {
         latestVersionLabel.textContent = "Edit history unavailable";
       }
     }
