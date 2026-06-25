@@ -259,6 +259,8 @@ def build_html(slides: list, meta: dict) -> str:
     <p><small>Designed to meet WCAG 2.2 Level AA requirements including descriptive text alternatives and audio descriptions.</small></p>
   </footer>
 
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+  <script src="assets/js/supabase-config.js"></script>
   <script src="assets/js/program.js" defer></script>
 </body>
 </html>
@@ -266,6 +268,13 @@ def build_html(slides: list, meta: dict) -> str:
 
 
 def main():
+    import subprocess
+    import sys
+
+    config_script = ROOT / "scripts" / "generate_config.py"
+    if config_script.exists():
+        subprocess.run([sys.executable, str(config_script)], check=True)
+
     slides = json.loads(SLIDES_JSON.read_text(encoding="utf-8"))
     meta = json.loads(META_JSON.read_text(encoding="utf-8"))
     OUTPUT.write_text(build_html(slides, meta), encoding="utf-8")

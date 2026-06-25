@@ -15,6 +15,23 @@
   var currentFields = {};
   var saveTimer = null;
   var isSaving = false;
+  var supabaseClient = null;
+
+  function getSupabaseConfig() {
+    return window.__SUPABASE_CONFIG__ || {};
+  }
+
+  function initSupabaseClient() {
+    var config = getSupabaseConfig();
+    if (!config.url || !config.anonKey || typeof supabase === "undefined") {
+      return null;
+    }
+    return supabase.createClient(config.url, config.anonKey);
+  }
+
+  function usingSupabase() {
+    return Boolean(supabaseClient);
+  }
 
   function announce(message) {
     if (saveStatus) {
@@ -80,13 +97,99 @@
     textarea.style.height = textarea.scrollHeight + "px";
   }
 
-  async function apiRequest(path, options) {
+  async function localApiRequest(path, options) {
     var response = await fetch(path, options);
     var payload = await response.json();
     if (!response.ok) {
       throw new Error(payload.error || "Request failed");
     }
     return payload;
+  }
+
+  async function fetchHistoryList() {
+    if (usingSupabase()) {
+      var result = await supabaseClient
+        .from("edit_history")
+        .select("*")
+        .order("created_at", { ascending: false });
+      if (result.error) {
+        throw result.error;
+      }
+      return { versions: result.data || [] };
+    }
+    return localApiRequest("/api/history");
+  }
+
+  async function fetchCurrentVersion() {
+    if (usingSupabase()) {
+      var result = await supabaseClient.from("current_edit_version").select("*").limit(1);
+      if (result.error) {
+        throw result.error;
+      }
+      var row = result.data && result.data[0];
+      if (!row) {
+        throw new Error("No current version");
+      }
+      return {
+        version: {
+          id: row.id,
+          createdAt: row.createdAt,
+          source: row.source,
+          author: row.author,
+          label: row.label,
+          fieldCount: row.fieldCount,
+          changedFields: row.changedFields,
+        },
+        fields: row.fields || {},
+      };
+    }
+    return localApiRequest("/api/history/current");
+  }
+
+  async function createVersion(fields, source, author, label) {
+    if (usingSupabase()) {
+      var result = await supabaseClient.rpc("create_edit_version", {
+        p_fields: fields,
+        p_source: source,
+        p_author: author,
+        p_label: label,
+      });
+      if (result.error) {
+        throw result.error;
+      }
+      return result.data;
+    }
+
+    return localApiRequest("/api/history", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fields: fields,
+        source: source,
+        author: author,
+        label: label,
+      }),
+    });
+  }
+
+  async function restoreVersionRemote(versionId, author) {
+    if (usingSupabase()) {
+      var result = await supabaseClient.rpc("restore_edit_version", {
+        p_version_id: versionId,
+        p_author: author,
+        p_label: null,
+      });
+      if (result.error) {
+        throw result.error;
+      }
+      return result.data;
+    }
+
+    return localApiRequest("/api/history/" + versionId + "/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ author: author }),
+    });
   }
 
   function updateLatestLabel(version) {
@@ -148,8 +251,8 @@
   }
 
   async function refreshHistory() {
-    var manifest = await apiRequest("/api/history");
-    var current = await apiRequest("/api/history/current");
+    var manifest = await fetchHistoryList();
+    var current = await fetchCurrentVersion();
     renderHistoryList(manifest.versions || [], current.version.id);
     updateLatestLabel(current.version);
     return manifest;
@@ -157,13 +260,21 @@
 
   async function loadCurrentVersion() {
     try {
-      var current = await apiRequest("/api/history/current");
+      var current = await fetchCurrentVersion();
       applyFields(current.fields || {});
       updateLatestLabel(current.version);
-      announce("Loaded latest shared version from edit history.");
+      announce(
+        usingSupabase()
+          ? "Loaded latest shared version from Supabase edit history."
+          : "Loaded latest shared version from edit history."
+      );
       return current;
     } catch (error) {
-      announce("Unable to load shared edit history. Using blank fields.");
+      if (usingSupabase()) {
+        announce("Unable to load Supabase edit history. Check your .env.local anon key and schema.");
+      } else {
+        announce("Unable to load shared edit history. Using blank fields.");
+      }
       currentFields = collectFields();
       return null;
     }
@@ -174,19 +285,9 @@
     isSaving = true;
 
     var fields = collectFields();
-    var payload = {
-      fields: fields,
-      source: source || "edit",
-      author: getAuthorName(),
-      label: label || "Auto-save after text edit",
-    };
 
     try {
-      var result = await apiRequest("/api/history", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      var result = await createVersion(fields, source || "edit", getAuthorName(), label || "Auto-save after text edit");
 
       if (!result.unchanged) {
         currentFields = fields;
@@ -216,13 +317,7 @@
     if (!confirmed) return;
 
     try {
-      var result = await apiRequest("/api/history/" + versionId + "/restore", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          author: getAuthorName(),
-        }),
-      });
+      var result = await restoreVersionRemote(versionId, getAuthorName());
       applyFields(result.fields || {});
       updateLatestLabel(result.version);
       await refreshHistory();
@@ -244,22 +339,19 @@
           throw new Error("Invalid file format");
         }
 
-        var result = await apiRequest("/api/history/upload", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            fields: fields,
-            author: getAuthorName(),
-            label: "Uploaded previous version (" + file.name + ")",
-          }),
-        });
+        var result = await createVersion(
+          fields,
+          "upload",
+          getAuthorName(),
+          "Uploaded previous version (" + file.name + ")"
+        );
 
         applyFields(fields);
         updateLatestLabel(result.version);
         await refreshHistory();
         announce("Uploaded previous version and saved it as the newest entry.");
       } catch (error) {
-        announce("Upload failed. Use a JSON file exported from this site or containing a fields object.");
+        announce("Upload failed. Use a JSON file containing a fields object.");
       }
     };
     reader.readAsText(file);
@@ -284,7 +376,7 @@
       } catch (error) {
         if (historyList) {
           historyList.innerHTML =
-            '<li class="history-empty">Unable to load edit history. Start the site with server.py.</li>';
+            '<li class="history-empty">Unable to load edit history. Check Supabase config or run server.py.</li>';
         }
       }
       historyDialog.showModal();
@@ -370,6 +462,15 @@
   }
 
   document.addEventListener("DOMContentLoaded", async function () {
+    supabaseClient = initSupabaseClient();
+
+    if (!usingSupabase()) {
+      var config = getSupabaseConfig();
+      if (!config.anonKey && latestVersionLabel) {
+        latestVersionLabel.textContent = "Add Supabase anon key to .env.local";
+      }
+    }
+
     initFields();
     initAudioButtons();
     initNavToggle();
@@ -378,7 +479,7 @@
     try {
       await refreshHistory();
     } catch (error) {
-      if (latestVersionLabel) {
+      if (latestVersionLabel && !usingSupabase()) {
         latestVersionLabel.textContent = "Edit history unavailable";
       }
     }
