@@ -10,12 +10,13 @@
   var historyClose = document.getElementById("history-close");
   var historyUploadInput = document.getElementById("history-upload-input");
   var historyUploadBtn = document.getElementById("history-upload-btn");
+  var saveVersionBtn = document.getElementById("save-version");
 
   var speechUtterance = null;
   var currentFields = {};
-  var saveTimer = null;
   var isSaving = false;
   var supabaseClient = null;
+  var currentVersionId = null;
 
   function getSupabaseConfig() {
     return window.__SUPABASE_CONFIG__ || {};
@@ -27,10 +28,10 @@
   }
 
   function initSupabaseClient() {
-    var config = getSupabaseConfig();
     if (!isSupabaseConfigured() || typeof supabase === "undefined") {
       return null;
     }
+    var config = getSupabaseConfig();
     return supabase.createClient(config.url, config.anonKey);
   }
 
@@ -55,10 +56,6 @@
     return null;
   }
 
-  function usingSupabase() {
-    return Boolean(supabaseClient);
-  }
-
   function announce(message) {
     if (saveStatus) {
       saveStatus.textContent = message;
@@ -79,6 +76,9 @@
   }
 
   function formatTimestamp(iso) {
+    if (!iso) {
+      return "Unknown time";
+    }
     try {
       return new Date(iso).toLocaleString(undefined, {
         dateStyle: "medium",
@@ -90,10 +90,52 @@
   }
 
   function sourceLabel(source) {
+    if (source === "save") return "Saved version";
     if (source === "upload") return "Uploaded version";
     if (source === "restore") return "Restored version";
     if (source === "initial") return "Initial version";
     return "Edited version";
+  }
+
+  function normalizeVersion(row) {
+    return {
+      id: row.id,
+      createdAt: row.createdAt || row.created_at,
+      source: row.source,
+      author: row.author,
+      label: row.label,
+      fieldCount: row.fieldCount != null ? row.fieldCount : row.field_count,
+      changedFields: row.changedFields != null ? row.changedFields : row.changed_fields,
+    };
+  }
+
+  function versionTitle(version) {
+    if (version.label && version.label.indexOf("Manual save") === 0) {
+      return version.label;
+    }
+    if (version.source === "save") {
+      return "Saved version · " + formatTimestamp(version.createdAt);
+    }
+    return sourceLabel(version.source);
+  }
+
+  function countNonEmptyFields(fields) {
+    return Object.keys(fields || {}).filter(function (key) {
+      return String(fields[key] || "").trim() !== "";
+    }).length;
+  }
+
+  function countChangedFields(previous, current) {
+    var keys = {};
+    Object.keys(previous || {}).forEach(function (key) {
+      keys[key] = true;
+    });
+    Object.keys(current || {}).forEach(function (key) {
+      keys[key] = true;
+    });
+    return Object.keys(keys).filter(function (key) {
+      return (previous[key] || "") !== (current[key] || "");
+    }).length;
   }
 
   function collectFields() {
@@ -133,26 +175,33 @@
   }
 
   async function fetchHistoryList() {
+    await ensureSupabaseClient();
+
     if (isSupabaseConfigured()) {
       if (!supabaseClient) {
         throw new Error("Supabase client unavailable");
       }
 
       var result = await supabaseClient
-        .from("edit_history")
-        .select("id, createdAt, source, author, label, fieldCount, changedFields, created_at")
+        .from("edit_versions")
+        .select("id, created_at, source, author, label, field_count, changed_fields")
         .order("created_at", { ascending: false });
 
       if (result.error) {
         throw result.error;
       }
 
-      return { versions: result.data || [] };
+      return {
+        versions: (result.data || []).map(normalizeVersion),
+      };
     }
+
     return localApiRequest("/api/history");
   }
 
   async function fetchCurrentVersion() {
+    await ensureSupabaseClient();
+
     if (isSupabaseConfigured()) {
       if (!supabaseClient) {
         throw new Error("Supabase client unavailable");
@@ -173,23 +222,23 @@
         throw new Error("No current version");
       }
 
+      var version = normalizeVersion(row);
+      currentVersionId = version.id;
+
       return {
-        version: {
-          id: row.id,
-          createdAt: row.created_at,
-          source: row.source,
-          author: row.author,
-          label: row.label,
-          fieldCount: row.field_count,
-          changedFields: row.changed_fields,
-        },
+        version: version,
         fields: row.fields || {},
       };
     }
-    return localApiRequest("/api/history/current");
+
+    var current = await localApiRequest("/api/history/current");
+    currentVersionId = current.version.id;
+    return current;
   }
 
   async function createVersion(fields, source, author, label) {
+    await ensureSupabaseClient();
+
     if (isSupabaseConfigured()) {
       if (!supabaseClient) {
         throw new Error("Supabase client unavailable");
@@ -219,7 +268,74 @@
     });
   }
 
+  async function saveManualVersion() {
+    if (isSaving) {
+      return;
+    }
+    isSaving = true;
+
+    var fields = collectFields();
+    var author = getAuthorName();
+    var savedAt = new Date().toISOString();
+    var label = "Manual save · " + formatTimestamp(savedAt);
+
+    try {
+      await ensureSupabaseClient();
+
+      if (isSupabaseConfigured()) {
+        if (!supabaseClient) {
+          throw new Error("Supabase client unavailable");
+        }
+
+        var previous = await fetchCurrentVersion().catch(function () {
+          return { fields: {} };
+        });
+
+        var insertResult = await supabaseClient
+          .from("edit_versions")
+          .insert({
+            source: "edit",
+            author: author,
+            label: label,
+            fields: fields,
+            field_count: countNonEmptyFields(fields),
+            changed_fields: countChangedFields(previous.fields || {}, fields),
+          })
+          .select("id, created_at, source, author, label, field_count, changed_fields")
+          .single();
+
+        if (insertResult.error) {
+          throw insertResult.error;
+        }
+
+        currentFields = fields;
+        currentVersionId = insertResult.data.id;
+        updateLatestLabel(normalizeVersion(insertResult.data));
+        announce("Version saved to edit history at " + formatTimestamp(insertResult.data.created_at) + ".");
+      } else {
+        var result = await createVersion(fields, "edit", author, label);
+        if (!result.unchanged) {
+          currentFields = fields;
+          updateLatestLabel(result.version);
+          announce("Version saved to edit history at " + formatTimestamp(result.version.createdAt) + ".");
+        } else {
+          announce("Version saved to edit history.");
+        }
+      }
+
+      if (historyDialog && historyDialog.open) {
+        await refreshHistory();
+      }
+    } catch (error) {
+      announce("Unable to save to edit history. Please try again.");
+    } finally {
+      isSaving = false;
+    }
+  }
+
   async function restoreVersionRemote(versionId, author) {
+    await ensureSupabaseClient();
+
     if (isSupabaseConfigured()) {
       if (!supabaseClient) {
         throw new Error("Supabase client unavailable");
@@ -244,29 +360,33 @@
   }
 
   function updateLatestLabel(version) {
-    if (!latestVersionLabel || !version) return;
+    if (!latestVersionLabel || !version) {
+      return;
+    }
     latestVersionLabel.textContent =
-      "Latest: " + formatTimestamp(version.createdAt) + " · " + sourceLabel(version.source);
+      "Latest: " + formatTimestamp(version.createdAt) + " · " + versionTitle(version);
   }
 
-  function renderHistoryList(versions, currentVersionId) {
-    if (!historyList) return;
+  function renderHistoryList(versions, activeVersionId) {
+    if (!historyList) {
+      return;
+    }
 
     if (!versions.length) {
-      historyList.innerHTML = '<li class="history-empty">No edit history yet.</li>';
+      historyList.innerHTML = '<li class="history-empty">No saved versions yet. Click Save to create one.</li>';
       return;
     }
 
     historyList.innerHTML = versions
       .map(function (version) {
-        var isCurrent = version.id === currentVersionId;
+        var isCurrent = version.id === activeVersionId;
         return (
           '<li class="history-item' +
           (isCurrent ? " is-current" : "") +
           '">' +
           '<div class="history-item-header">' +
           '<p class="history-item-title">' +
-          sourceLabel(version.source) +
+          versionTitle(version) +
           "</p>" +
           (isCurrent ? '<span class="history-badge">Current</span>' : "") +
           "</div>" +
@@ -304,7 +424,8 @@
   async function refreshHistory() {
     var manifest = await fetchHistoryList();
     var current = await fetchCurrentVersion();
-    renderHistoryList(manifest.versions || [], current.version.id);
+    currentVersionId = current.version.id;
+    renderHistoryList(manifest.versions || [], currentVersionId);
     updateLatestLabel(current.version);
     return manifest;
   }
@@ -326,49 +447,20 @@
         if (latestVersionLabel) {
           latestVersionLabel.textContent = "Supabase connection issue";
         }
-      } else {
-        announce("Unable to load shared edit history. Using blank fields.");
       }
       currentFields = collectFields();
       return null;
     }
   }
 
-  async function saveVersion(source, label) {
-    if (isSaving) return;
-    isSaving = true;
-
-    var fields = collectFields();
-
-    try {
-      var result = await createVersion(fields, source || "edit", getAuthorName(), label || "Auto-save after text edit");
-
-      if (!result.unchanged) {
-        currentFields = fields;
-        updateLatestLabel(result.version);
-        await refreshHistory();
-        announce("Saved new version to edit history at " + new Date().toLocaleTimeString() + ".");
-      }
-    } catch (error) {
-      announce("Unable to save to edit history. Please try again.");
-    } finally {
-      isSaving = false;
-    }
-  }
-
-  function scheduleSave() {
-    if (saveTimer) {
-      window.clearTimeout(saveTimer);
-    }
-    saveTimer = window.setTimeout(function () {
-      saveVersion("edit", "Auto-save after text edit");
-    }, 1500);
-  }
-
   async function restoreVersion(versionId) {
-    if (!versionId) return;
+    if (!versionId) {
+      return;
+    }
     var confirmed = window.confirm("Restore this previous version? A new entry will be added to the edit history.");
-    if (!confirmed) return;
+    if (!confirmed) {
+      return;
+    }
 
     try {
       var result = await restoreVersionRemote(versionId, getAuthorName());
@@ -382,7 +474,9 @@
   }
 
   async function uploadVersion(file) {
-    if (!file) return;
+    if (!file) {
+      return;
+    }
 
     var reader = new FileReader();
     reader.onload = async function () {
@@ -416,25 +510,40 @@
       autoResize(field);
       field.addEventListener("input", function () {
         autoResize(field);
-        scheduleSave();
       });
     });
   }
 
+  function initSaveButton() {
+    if (!saveVersionBtn) {
+      return;
+    }
+    saveVersionBtn.addEventListener("click", function () {
+      saveManualVersion();
+    });
+  }
+
   function initHistoryDialog() {
-    if (!historyDialog || !historyOpen) return;
+    if (!historyDialog || !historyOpen) {
+      return;
+    }
 
     historyOpen.addEventListener("click", async function () {
+      if (historyList) {
+        historyList.innerHTML = '<li class="history-empty">Loading saved versions…</li>';
+      }
+      historyDialog.showModal();
+
       try {
+        await ensureSupabaseClient();
         await refreshHistory();
       } catch (error) {
         if (historyList) {
           historyList.innerHTML = isSupabaseConfigured()
-            ? '<li class="history-empty">Unable to load edit history from Supabase.</li>'
+            ? '<li class="history-empty">Unable to load saved versions from Supabase.</li>'
             : '<li class="history-empty">Unable to load edit history. Run server.py for local history.</li>';
         }
       }
-      historyDialog.showModal();
     });
 
     if (historyClose) {
@@ -507,25 +616,43 @@
   function initNavToggle() {
     var toggle = document.getElementById("nav-toggle");
     var list = document.getElementById("slide-nav-list");
-    if (!toggle || !list) return;
+    if (!toggle || !list) {
+      return;
+    }
 
     toggle.addEventListener("click", function () {
       var expanded = toggle.getAttribute("aria-expanded") === "true";
-      toggle.setAttribute("aria-expanded", String(!expanded));
-      list.classList.toggle("is-open", !expanded);
+      var nextExpanded = !expanded;
+      toggle.setAttribute("aria-expanded", String(nextExpanded));
+      list.classList.toggle("is-open", nextExpanded);
+      toggle.textContent = nextExpanded ? "Hide slides" : "Show slides";
+    });
+  }
+
+  function initStatusBarToggle() {
+    var toggle = document.getElementById("status-bar-toggle");
+    var panel = document.getElementById("status-bar-panel");
+    if (!toggle || !panel) {
+      return;
+    }
+
+    toggle.addEventListener("click", function () {
+      var expanded = toggle.getAttribute("aria-expanded") === "true";
+      var nextExpanded = !expanded;
+      toggle.setAttribute("aria-expanded", String(nextExpanded));
+      panel.classList.toggle("is-open", nextExpanded);
+      toggle.textContent = nextExpanded ? "Hide controls" : "Show controls";
     });
   }
 
   document.addEventListener("DOMContentLoaded", async function () {
     await ensureSupabaseClient();
 
-    if (!isSupabaseConfigured() && latestVersionLabel) {
-      latestVersionLabel.textContent = "Local mode — start server.py for shared history";
-    }
-
     initFields();
+    initSaveButton();
     initAudioButtons();
     initNavToggle();
+    initStatusBarToggle();
     initHistoryDialog();
     await loadCurrentVersion();
     try {

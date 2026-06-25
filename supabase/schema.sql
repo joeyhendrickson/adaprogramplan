@@ -22,7 +22,7 @@ create table public.edit_versions (
   created_at timestamptz not null default timezone('utc', now()),
 
   source text not null default 'edit'
-    check (source in ('edit', 'upload', 'restore', 'initial')),
+    check (source in ('edit', 'upload', 'restore', 'initial', 'save')),
 
   author text not null default 'Anonymous',
   label text not null default 'Auto-save after text edit',

@@ -185,8 +185,41 @@ def build_html(slides: list, meta: dict) -> str:
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="assets/css/program.css">
+  <script>
+    (function () {{
+      try {{
+        if (sessionStorage.getItem("cscc-site-auth") === "1") {{
+          document.documentElement.classList.add("site-unlocked");
+        }}
+      }} catch (error) {{
+        // Ignore storage errors in restricted contexts.
+      }}
+    }})();
+  </script>
 </head>
 <body>
+  <div class="site-gate" id="site-gate" role="dialog" aria-modal="true" aria-labelledby="site-gate-title">
+    <div class="site-gate-card">
+      <p class="site-gate-org">Columbus State Community College</p>
+      <h1 class="site-gate-title" id="site-gate-title">CSCC Digital Accessibility &amp; WCAG 2.2 Program</h1>
+      <p class="site-gate-intro">Enter the access password to view this site.</p>
+      <form class="site-gate-form" id="site-gate-form">
+        <label class="site-gate-label" for="site-gate-password">Password</label>
+        <input
+          class="site-gate-input"
+          type="password"
+          id="site-gate-password"
+          name="password"
+          autocomplete="current-password"
+          required
+        >
+        <p class="site-gate-error" id="site-gate-error" role="alert" hidden>Incorrect password. Please try again.</p>
+        <button type="submit" class="btn btn-primary site-gate-submit">Enter site</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="site-shell" id="site-shell" hidden aria-hidden="true">
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
   <header class="site-header" role="banner">
@@ -195,11 +228,28 @@ def build_html(slides: list, meta: dict) -> str:
         <p class="org-name">Columbus State Community College</p>
         <h1 class="site-title">CSCC Digital Accessibility &amp; WCAG 2.2 Program</h1>
       </div>
-      <div class="header-actions">
-        <p class="latest-version" id="latest-version-label">Latest version loading…</p>
-        <button type="button" class="btn btn-header" id="history-open" aria-haspopup="dialog" aria-controls="history-dialog">
-          Edit history
+    </div>
+    <div class="status-bar" id="status-bar">
+      <div class="status-bar-inner">
+        <button
+          type="button"
+          class="status-bar-toggle btn btn-header"
+          id="status-bar-toggle"
+          aria-expanded="true"
+          aria-controls="status-bar-panel"
+        >
+          Hide controls
         </button>
+        <div class="status-bar-panel is-open" id="status-bar-panel">
+          <p class="status-chip latest-version" id="latest-version-label">Latest version loading…</p>
+          <button type="button" class="btn btn-header status-chip-btn" id="history-open" aria-haspopup="dialog" aria-controls="history-dialog">
+            Edit history
+          </button>
+          <p id="save-status" class="status-chip save-status" role="status" aria-live="polite" aria-atomic="true">
+            Use Save to store a timestamped version in the shared edit history.
+          </p>
+          <button type="button" class="btn btn-primary status-chip-btn" id="save-version">Save</button>
+        </div>
       </div>
     </div>
   </header>
@@ -211,7 +261,7 @@ def build_html(slides: list, meta: dict) -> str:
         <button type="button" class="btn btn-secondary history-close" id="history-close" aria-label="Close edit history">Close</button>
       </header>
       <p class="history-intro">
-        All visitors share this edit log. Each save creates a new version at the top of the list.
+        All visitors share this edit log. Click Save to store a timestamped version, then open this panel to review or restore previous saves.
       </p>
       <div class="history-upload">
         <label class="upload-label" for="history-upload-input">Upload a previous version</label>
@@ -226,20 +276,14 @@ def build_html(slides: list, meta: dict) -> str:
 
   <nav class="site-nav" aria-label="Presentation slides">
     <div class="nav-inner">
-      <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="slide-nav-list" id="nav-toggle">
-        Slide menu
+      <button type="button" class="nav-toggle" aria-expanded="true" aria-controls="slide-nav-list" id="nav-toggle">
+        Hide slides
       </button>
-      <ul class="nav-list" id="slide-nav-list">
+      <ul class="nav-list is-open" id="slide-nav-list">
         {nav}
       </ul>
     </div>
   </nav>
-
-  <div class="toolbar" role="region" aria-label="Editor status">
-    <p id="save-status" class="save-status" role="status" aria-live="polite" aria-atomic="true">
-      Edits save automatically to the shared edit history.
-    </p>
-  </div>
 
   <main id="main-content" class="site-main" role="main">
     <div class="intro-block">
@@ -258,7 +302,9 @@ def build_html(slides: list, meta: dict) -> str:
     <p>Columbus State Community College — Digital Accessibility Program</p>
     <p><small>Designed to meet WCAG 2.2 Level AA requirements including descriptive text alternatives and audio descriptions.</small></p>
   </footer>
+  </div>
 
+  <script src="assets/js/site-gate.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script src="assets/js/supabase-config.js"></script>
   <script src="assets/js/program.js" defer></script>
