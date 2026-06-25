@@ -1,0 +1,14 @@
+{
+  "currentVersionId": "b0e50e96-f605-4d50-8c67-df325cf78352",
+  "versions": [
+    {
+      "id": "b0e50e96-f605-4d50-8c67-df325cf78352",
+      "createdAt": "2026-06-25T19:27:14Z",
+      "source": "initial",
+      "author": "System",
+      "label": "Initial blank version",
+      "fieldCount": 0,
+      "changedFields": 0
+    }
+  ]
+}

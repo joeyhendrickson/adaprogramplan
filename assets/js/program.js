@@ -1,0 +1,386 @@
+(function () {
+  "use strict";
+
+  var AUTHOR_KEY = "cscc-editor-name";
+  var saveStatus = document.getElementById("save-status");
+  var latestVersionLabel = document.getElementById("latest-version-label");
+  var historyDialog = document.getElementById("history-dialog");
+  var historyList = document.getElementById("history-list");
+  var historyOpen = document.getElementById("history-open");
+  var historyClose = document.getElementById("history-close");
+  var historyUploadInput = document.getElementById("history-upload-input");
+  var historyUploadBtn = document.getElementById("history-upload-btn");
+
+  var speechUtterance = null;
+  var currentFields = {};
+  var saveTimer = null;
+  var isSaving = false;
+
+  function announce(message) {
+    if (saveStatus) {
+      saveStatus.textContent = message;
+    }
+  }
+
+  function getAuthorName() {
+    var stored = localStorage.getItem(AUTHOR_KEY);
+    if (stored) {
+      return stored;
+    }
+    var name = window.prompt("Enter your name for the edit history log:", "");
+    if (name && name.trim()) {
+      localStorage.setItem(AUTHOR_KEY, name.trim());
+      return name.trim();
+    }
+    return "Anonymous";
+  }
+
+  function formatTimestamp(iso) {
+    try {
+      return new Date(iso).toLocaleString(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      });
+    } catch (error) {
+      return iso;
+    }
+  }
+
+  function sourceLabel(source) {
+    if (source === "upload") return "Uploaded version";
+    if (source === "restore") return "Restored version";
+    if (source === "initial") return "Initial version";
+    return "Edited version";
+  }
+
+  function collectFields() {
+    var fields = {};
+    document.querySelectorAll(".editable-field").forEach(function (field) {
+      var key = field.getAttribute("data-storage-key");
+      if (key) {
+        fields[key] = field.value;
+      }
+    });
+    return fields;
+  }
+
+  function applyFields(fields) {
+    document.querySelectorAll(".editable-field").forEach(function (field) {
+      var key = field.getAttribute("data-storage-key");
+      if (key) {
+        field.value = fields[key] || "";
+        autoResize(field);
+      }
+    });
+    currentFields = fields;
+  }
+
+  function autoResize(textarea) {
+    textarea.style.height = "auto";
+    textarea.style.height = textarea.scrollHeight + "px";
+  }
+
+  async function apiRequest(path, options) {
+    var response = await fetch(path, options);
+    var payload = await response.json();
+    if (!response.ok) {
+      throw new Error(payload.error || "Request failed");
+    }
+    return payload;
+  }
+
+  function updateLatestLabel(version) {
+    if (!latestVersionLabel || !version) return;
+    latestVersionLabel.textContent =
+      "Latest: " + formatTimestamp(version.createdAt) + " · " + sourceLabel(version.source);
+  }
+
+  function renderHistoryList(versions, currentVersionId) {
+    if (!historyList) return;
+
+    if (!versions.length) {
+      historyList.innerHTML = '<li class="history-empty">No edit history yet.</li>';
+      return;
+    }
+
+    historyList.innerHTML = versions
+      .map(function (version) {
+        var isCurrent = version.id === currentVersionId;
+        return (
+          '<li class="history-item' +
+          (isCurrent ? " is-current" : "") +
+          '">' +
+          '<div class="history-item-header">' +
+          '<p class="history-item-title">' +
+          sourceLabel(version.source) +
+          "</p>" +
+          (isCurrent ? '<span class="history-badge">Current</span>' : "") +
+          "</div>" +
+          '<p class="history-meta">' +
+          formatTimestamp(version.createdAt) +
+          " · " +
+          (version.author || "Anonymous") +
+          "<br>" +
+          (version.label || "") +
+          "<br>" +
+          (version.changedFields || 0) +
+          " field(s) changed · " +
+          (version.fieldCount || 0) +
+          " field(s) with text" +
+          "</p>" +
+          '<div class="history-item-actions">' +
+          (isCurrent
+            ? ""
+            : '<button type="button" class="btn btn-secondary history-restore" data-version-id="' +
+              version.id +
+              '">Restore this version</button>') +
+          "</div>" +
+          "</li>"
+        );
+      })
+      .join("");
+
+    historyList.querySelectorAll(".history-restore").forEach(function (button) {
+      button.addEventListener("click", function () {
+        restoreVersion(button.getAttribute("data-version-id"));
+      });
+    });
+  }
+
+  async function refreshHistory() {
+    var manifest = await apiRequest("/api/history");
+    var current = await apiRequest("/api/history/current");
+    renderHistoryList(manifest.versions || [], current.version.id);
+    updateLatestLabel(current.version);
+    return manifest;
+  }
+
+  async function loadCurrentVersion() {
+    try {
+      var current = await apiRequest("/api/history/current");
+      applyFields(current.fields || {});
+      updateLatestLabel(current.version);
+      announce("Loaded latest shared version from edit history.");
+      return current;
+    } catch (error) {
+      announce("Unable to load shared edit history. Using blank fields.");
+      currentFields = collectFields();
+      return null;
+    }
+  }
+
+  async function saveVersion(source, label) {
+    if (isSaving) return;
+    isSaving = true;
+
+    var fields = collectFields();
+    var payload = {
+      fields: fields,
+      source: source || "edit",
+      author: getAuthorName(),
+      label: label || "Auto-save after text edit",
+    };
+
+    try {
+      var result = await apiRequest("/api/history", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (!result.unchanged) {
+        currentFields = fields;
+        updateLatestLabel(result.version);
+        await refreshHistory();
+        announce("Saved new version to edit history at " + new Date().toLocaleTimeString() + ".");
+      }
+    } catch (error) {
+      announce("Unable to save to edit history. Please try again.");
+    } finally {
+      isSaving = false;
+    }
+  }
+
+  function scheduleSave() {
+    if (saveTimer) {
+      window.clearTimeout(saveTimer);
+    }
+    saveTimer = window.setTimeout(function () {
+      saveVersion("edit", "Auto-save after text edit");
+    }, 1500);
+  }
+
+  async function restoreVersion(versionId) {
+    if (!versionId) return;
+    var confirmed = window.confirm("Restore this previous version? A new entry will be added to the edit history.");
+    if (!confirmed) return;
+
+    try {
+      var result = await apiRequest("/api/history/" + versionId + "/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          author: getAuthorName(),
+        }),
+      });
+      applyFields(result.fields || {});
+      updateLatestLabel(result.version);
+      await refreshHistory();
+      announce("Restored previous version and saved it as the newest entry.");
+    } catch (error) {
+      announce("Unable to restore that version.");
+    }
+  }
+
+  async function uploadVersion(file) {
+    if (!file) return;
+
+    var reader = new FileReader();
+    reader.onload = async function () {
+      try {
+        var parsed = JSON.parse(reader.result);
+        var fields = parsed.fields || parsed;
+        if (!fields || typeof fields !== "object" || Array.isArray(fields)) {
+          throw new Error("Invalid file format");
+        }
+
+        var result = await apiRequest("/api/history/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            fields: fields,
+            author: getAuthorName(),
+            label: "Uploaded previous version (" + file.name + ")",
+          }),
+        });
+
+        applyFields(fields);
+        updateLatestLabel(result.version);
+        await refreshHistory();
+        announce("Uploaded previous version and saved it as the newest entry.");
+      } catch (error) {
+        announce("Upload failed. Use a JSON file exported from this site or containing a fields object.");
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function initFields() {
+    document.querySelectorAll(".editable-field").forEach(function (field) {
+      autoResize(field);
+      field.addEventListener("input", function () {
+        autoResize(field);
+        scheduleSave();
+      });
+    });
+  }
+
+  function initHistoryDialog() {
+    if (!historyDialog || !historyOpen) return;
+
+    historyOpen.addEventListener("click", async function () {
+      try {
+        await refreshHistory();
+      } catch (error) {
+        if (historyList) {
+          historyList.innerHTML =
+            '<li class="history-empty">Unable to load edit history. Start the site with server.py.</li>';
+        }
+      }
+      historyDialog.showModal();
+    });
+
+    if (historyClose) {
+      historyClose.addEventListener("click", function () {
+        historyDialog.close();
+      });
+    }
+
+    historyDialog.addEventListener("click", function (event) {
+      if (event.target === historyDialog) {
+        historyDialog.close();
+      }
+    });
+
+    if (historyUploadBtn && historyUploadInput) {
+      historyUploadBtn.addEventListener("click", function () {
+        if (historyUploadInput.files && historyUploadInput.files[0]) {
+          uploadVersion(historyUploadInput.files[0]);
+          historyUploadInput.value = "";
+        } else {
+          announce("Choose a JSON file to upload.");
+        }
+      });
+    }
+  }
+
+  function stopAudio() {
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    announce("Audio description stopped.");
+  }
+
+  function playAudioDescription(text) {
+    if (!("speechSynthesis" in window)) {
+      announce("Audio description is not supported in this browser. Please read the detailed description text.");
+      return;
+    }
+
+    stopAudio();
+    speechUtterance = new SpeechSynthesisUtterance(text);
+    speechUtterance.rate = 0.95;
+    speechUtterance.pitch = 1;
+    speechUtterance.onend = function () {
+      announce("Audio description finished.");
+    };
+    speechUtterance.onerror = function () {
+      announce("Unable to play audio description. Please read the detailed description text.");
+    };
+    window.speechSynthesis.speak(speechUtterance);
+    announce("Playing audio description.");
+  }
+
+  function initAudioButtons() {
+    document.querySelectorAll(".audio-desc-btn").forEach(function (button) {
+      button.addEventListener("click", function () {
+        var targetId = button.getAttribute("data-audio-target");
+        var target = targetId ? document.getElementById(targetId) : null;
+        if (target) {
+          playAudioDescription(target.textContent.trim());
+        }
+      });
+    });
+
+    document.querySelectorAll('[data-action="stop-audio"]').forEach(function (button) {
+      button.addEventListener("click", stopAudio);
+    });
+  }
+
+  function initNavToggle() {
+    var toggle = document.getElementById("nav-toggle");
+    var list = document.getElementById("slide-nav-list");
+    if (!toggle || !list) return;
+
+    toggle.addEventListener("click", function () {
+      var expanded = toggle.getAttribute("aria-expanded") === "true";
+      toggle.setAttribute("aria-expanded", String(!expanded));
+      list.classList.toggle("is-open", !expanded);
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", async function () {
+    initFields();
+    initAudioButtons();
+    initNavToggle();
+    initHistoryDialog();
+    await loadCurrentVersion();
+    try {
+      await refreshHistory();
+    } catch (error) {
+      if (latestVersionLabel) {
+        latestVersionLabel.textContent = "Edit history unavailable";
+      }
+    }
+  });
+})();

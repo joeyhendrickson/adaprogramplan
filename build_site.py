@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Generate accessible editable website from Keynote/PPTX export."""
+
+import html
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+SLIDES_JSON = ROOT / "exports" / "slides.json"
+META_JSON = ROOT / "data" / "slide-meta.json"
+IMAGES_DIR = ROOT / "assets" / "images"
+OUTPUT = ROOT / "index.html"
+
+
+def png_dimensions(path: Path) -> tuple[int, int]:
+    with path.open("rb") as handle:
+        handle.seek(16)
+        width, height = int.from_bytes(handle.read(4), "big"), int.from_bytes(handle.read(4), "big")
+    return width, height
+
+
+def get_picture_shape(slide: dict) -> dict | None:
+    return next((shape for shape in slide["shapes"] if shape.get("is_picture")), None)
+
+
+def normalize_field(shape: dict, picture: dict | None) -> dict:
+    if not picture:
+        return shape
+
+    left = picture["left_pct"]
+    top = picture["top_pct"]
+    width = picture["width_pct"]
+    height = picture["height_pct"]
+
+    return {
+        "left_pct": (shape["left_pct"] - left) / width * 100,
+        "top_pct": (shape["top_pct"] - top) / height * 100,
+        "width_pct": shape["width_pct"] / width * 100,
+        "height_pct": shape["height_pct"] / height * 100,
+    }
+
+
+def esc(value: str) -> str:
+    return html.escape(value, quote=True)
+
+
+def field_label(slide_num: int, slide_title: str, field_index: int, shape: dict) -> str:
+    row_hint = f"vertical position {shape['top_pct']:.1f}%"
+    col_hint = f"horizontal position {shape['left_pct']:.1f}%"
+    return (
+        f"Editable text field {field_index} on slide {slide_num}: {slide_title}. "
+        f"Located at {col_hint}, {row_hint}."
+    )
+
+
+def build_editable_field(
+    slide_num: int,
+    slide_title: str,
+    field_index: int,
+    shape: dict,
+    picture: dict | None,
+) -> str:
+    field_id = f"slide-{slide_num:02d}-field-{field_index:02d}"
+    normalized = normalize_field(shape, picture)
+    label = field_label(slide_num, slide_title, field_index, normalized)
+    return f"""
+      <div class="field-wrap" style="left:{normalized['left_pct']:.4f}%;top:{normalized['top_pct']:.4f}%;width:{normalized['width_pct']:.4f}%;height:{normalized['height_pct']:.4f}%;">
+        <label class="visually-hidden" for="{field_id}">{esc(label)}</label>
+        <textarea
+          id="{field_id}"
+          class="editable-field"
+          name="{field_id}"
+          rows="1"
+          aria-label="{esc(label)}"
+          placeholder="Enter text"
+          data-storage-key="{field_id}"
+        ></textarea>
+      </div>"""
+
+
+def build_slide_section(slide: dict, meta: dict) -> str:
+    num = slide["num"]
+    key = str(num)
+    m = meta.get(key, {})
+    title = m.get("title", slide.get("title", f"Slide {num}"))
+    alt = m.get("alt", title)
+    long_desc = m.get("longDescription", alt)
+    audio_desc = m.get("audioDescription", long_desc)
+    section_id = f"slide-{num:02d}"
+
+    textboxes = [s for s in slide["shapes"] if s.get("is_textbox")]
+    rectangles = [s for s in slide["shapes"] if s.get("text") == "" and s["name"] == "Rectangle" and not s.get("is_picture")]
+
+    picture = get_picture_shape(slide)
+    image_path = IMAGES_DIR / f"slide-{num:02d}.png"
+    img_width, img_height = png_dimensions(image_path) if image_path.exists() else (1672, 941)
+
+    fields_html = ""
+    for idx, shape in enumerate(textboxes, 1):
+        fields_html += build_editable_field(num, title, idx, shape, picture)
+
+    for idx, shape in enumerate(rectangles, len(textboxes) + 1):
+        fields_html += build_editable_field(num, title, idx, shape, picture)
+
+    has_fields = bool(textboxes or rectangles)
+    fields_note = (
+        f'<p class="slide-note" id="{section_id}-fields-note">This slide contains {len(textboxes) + len(rectangles)} editable text fields overlaid on the visual. Tab through fields to enter or update content. Changes save automatically in your browser.</p>'
+        if has_fields
+        else ""
+    )
+
+    return f"""
+    <section class="slide-section" id="{section_id}" aria-labelledby="{section_id}-heading">
+      <div class="slide-header">
+        <h2 id="{section_id}-heading">{esc(title)}</h2>
+        <p class="slide-number" aria-hidden="true">Slide {num} of 16</p>
+      </div>
+
+      {fields_note}
+
+      <figure class="slide-figure" role="group" aria-labelledby="{section_id}-heading" aria-describedby="{section_id}-long-desc">
+        <div class="slide-canvas" data-slide="{num}" style="aspect-ratio: {img_width} / {img_height};">
+          <img
+            src="assets/images/slide-{num:02d}.png"
+            alt="{esc(alt)}"
+            class="slide-image"
+            loading="{'eager' if num <= 2 else 'lazy'}"
+            decoding="async"
+            width="{img_width}"
+            height="{img_height}"
+          />
+          <div class="field-layer" aria-hidden="false">
+            {fields_html}
+          </div>
+        </div>
+        <figcaption class="visually-hidden">{esc(alt)}</figcaption>
+      </figure>
+
+      <details class="accessibility-panel" id="{section_id}-details">
+        <summary>Detailed description and audio description for {esc(title)}</summary>
+        <div class="accessibility-panel-body">
+          <h3 class="accessibility-subheading">Detailed description</h3>
+          <p id="{section_id}-long-desc">{esc(long_desc)}</p>
+          <h3 class="accessibility-subheading">Audio description</h3>
+          <p id="{section_id}-audio-desc" class="audio-desc-text">{esc(audio_desc)}</p>
+          <button
+            type="button"
+            class="btn btn-secondary audio-desc-btn"
+            data-audio-target="{section_id}-audio-desc"
+            aria-describedby="{section_id}-audio-desc"
+          >
+            Play audio description
+          </button>
+          <button type="button" class="btn btn-secondary stop-audio-btn" data-action="stop-audio">
+            Stop audio
+          </button>
+        </div>
+      </details>
+    </section>"""
+
+
+def build_nav(slides: list, meta: dict) -> str:
+    items = []
+    for slide in slides:
+        num = slide["num"]
+        title = meta.get(str(num), {}).get("title", slide.get("title", f"Slide {num}"))
+        items.append(
+            f'<li><a href="#slide-{num:02d}" class="nav-link">{num}. {esc(title)}</a></li>'
+        )
+    return "\n        ".join(items)
+
+
+def build_html(slides: list, meta: dict) -> str:
+    sections = "\n".join(build_slide_section(slide, meta) for slide in slides)
+    nav = build_nav(slides, meta)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CSCC Digital Accessibility &amp; WCAG 2.2 Program</title>
+  <meta name="description" content="Columbus State Community College Digital Accessibility and WCAG 2.2 Program — accessible, editable program presentation.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/css/program.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header" role="banner">
+    <div class="header-inner">
+      <div class="header-text">
+        <p class="org-name">Columbus State Community College</p>
+        <h1 class="site-title">CSCC Digital Accessibility &amp; WCAG 2.2 Program</h1>
+      </div>
+      <div class="header-actions">
+        <p class="latest-version" id="latest-version-label">Latest version loading…</p>
+        <button type="button" class="btn btn-header" id="history-open" aria-haspopup="dialog" aria-controls="history-dialog">
+          Edit history
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <dialog class="history-dialog" id="history-dialog" aria-labelledby="history-dialog-title">
+    <div class="history-dialog-inner">
+      <header class="history-dialog-header">
+        <h2 id="history-dialog-title">Edit history</h2>
+        <button type="button" class="btn btn-secondary history-close" id="history-close" aria-label="Close edit history">Close</button>
+      </header>
+      <p class="history-intro">
+        All visitors share this edit log. Each save creates a new version at the top of the list.
+      </p>
+      <div class="history-upload">
+        <label class="upload-label" for="history-upload-input">Upload a previous version</label>
+        <input type="file" id="history-upload-input" accept="application/json,.json">
+        <button type="button" class="btn btn-secondary" id="history-upload-btn">Upload file</button>
+      </div>
+      <ol class="history-list" id="history-list" aria-live="polite" aria-relevant="additions removals">
+        <li class="history-empty">Loading edit history…</li>
+      </ol>
+    </div>
+  </dialog>
+
+  <nav class="site-nav" aria-label="Presentation slides">
+    <div class="nav-inner">
+      <button type="button" class="nav-toggle" aria-expanded="false" aria-controls="slide-nav-list" id="nav-toggle">
+        Slide menu
+      </button>
+      <ul class="nav-list" id="slide-nav-list">
+        {nav}
+      </ul>
+    </div>
+  </nav>
+
+  <div class="toolbar" role="region" aria-label="Editor status">
+    <p id="save-status" class="save-status" role="status" aria-live="polite" aria-atomic="true">
+      Edits save automatically to the shared edit history.
+    </p>
+  </div>
+
+  <main id="main-content" class="site-main" role="main">
+    <div class="intro-block">
+      <h2 class="intro-heading">Accessible editable program presentation</h2>
+      <p>
+        This website presents the ADA Compliance Program slides in an accessible format.
+        Slides with timeline and detail overlays include editable text fields wherever the
+        original presentation marked content as <strong>Text</strong>. Use Tab to move between
+        fields. Each slide includes a detailed description and optional audio description.
+      </p>
+    </div>
+    {sections}
+  </main>
+
+  <footer class="site-footer" role="contentinfo">
+    <p>Columbus State Community College — Digital Accessibility Program</p>
+    <p><small>Designed to meet WCAG 2.2 Level AA requirements including descriptive text alternatives and audio descriptions.</small></p>
+  </footer>
+
+  <script src="assets/js/program.js" defer></script>
+</body>
+</html>
+"""
+
+
+def main():
+    slides = json.loads(SLIDES_JSON.read_text(encoding="utf-8"))
+    meta = json.loads(META_JSON.read_text(encoding="utf-8"))
+    OUTPUT.write_text(build_html(slides, meta), encoding="utf-8")
+    print(f"Generated {OUTPUT}")
+
+
+if __name__ == "__main__":
+    main()
