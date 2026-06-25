@@ -531,9 +531,7 @@
     try {
       await refreshHistory();
     } catch (error) {
-      if (latestVersionLabel && !isSupabaseConfigured()) {
-        latestVersionLabel.textContent = "Edit history unavailable";
-      }
+      // History panel still works; latest version label stays as set by loadCurrentVersion.
     }
   });
 })();
